@@ -38,6 +38,7 @@ let particles = []; // 消除特效的粒子系統
 const MAX_PARTICLES = 60; // 效能優化：限制手機螢幕同畫面極限粒子星芒數以確保 60 FPS
 let animId;
 let isGameOver = false;
+let lastTime = 0; // 用於計算 Delta Time
 
 // ====== 貓爪撥動動畫系統 ======
 const pawImgs = [];
@@ -170,7 +171,8 @@ function initGame() {
     
     // 如果已有迴圈，則先取消
     if (animId) cancelAnimationFrame(animId);
-    animLoop();
+    lastTime = performance.now(); // 重置時間基準
+    animLoop(lastTime);
 }
 
 // 產生新掉落方塊
@@ -192,65 +194,63 @@ function spawnBlock() {
 }
 
 // 動畫主迴圈
-function animLoop() {
-    updatePhysics();
+function animLoop(timestamp) {
+    // 計算 Delta Time (毫秒)，並以 60 FPS (16.67ms) 為基準係數
+    let deltaTime = timestamp - lastTime;
+    lastTime = timestamp;
+    
+    // 限制最大 dt 避免切換分頁後大跳轉 (最高補償 3 幀)
+    let dtFactor = Math.min(deltaTime / (1000 / 60), 3);
+
+    updatePhysics(dtFactor);
     drawEverything();
+    
     if (!isGameOver || particles.length > 0) {
         animId = requestAnimationFrame(animLoop);
     }
 }
 
 // 物理與邏輯更新
-function updatePhysics() {
+function updatePhysics(dt) {
     // 遊戲時間與難度倍率更新 (每 30 秒增加 10% 速度)
     if (!isGameOver) {
         let elapsedTime = (Date.now() - gameStartTime) / 1000;
         speedMultiplier = Math.pow(1.1, Math.floor(elapsedTime / 30));
     }
 
-    // 平滑旋轉底盤 (Lerp 插值)
-    visualTheta += (targetTheta - visualTheta) * 0.15;
+    // 平滑旋轉底盤 (Lerp 插值，改為時間基準確保不同 FPS 速度一致)
+    visualTheta += (targetTheta - visualTheta) * (1 - Math.pow(1 - 0.15, dt));
     
     // 平滑恢復底盤縮放 (碰撞彈性反饋)
-    boardScale += (1.0 - boardScale) * 0.15;
+    boardScale += (1.0 - boardScale) * (1 - Math.pow(1 - 0.15, dt));
     
     // 處理掉落方塊
     if (fallingBlock && !isGameOver) {
-        fallingBlock.vy += 0.105 * speedMultiplier; // 重力加速度降低了 30%
+        fallingBlock.vy += 0.105 * speedMultiplier * dt; // 重力加速度
         if (fallingBlock.vy > fallingBlock.maxVy) {
             fallingBlock.vy = fallingBlock.maxVy;
         }
-        fallingBlock.y += fallingBlock.vy;
+        fallingBlock.y += fallingBlock.vy * dt; // 依據 dt 移動
         
-        // 推算目前直直朝上的圓柱是哪一根 (Global 角度 270 度即是正上方)
-        // 數學: col * 45 + visualTheta = -90 (或270) -> col = (-90 - targetTheta)/45
-        // 備註: 這裡使用 targetTheta，讓玩家在短時間快速轉向時依然「精準」鎖定目標，防止誤觸
+        // 推算目前直直朝上的圓柱是哪一根
         let currentUpCol = Math.round((-90 - targetTheta) / 45) % 8;
-        currentUpCol = (currentUpCol + 8) % 8; // 保持為 0~7 的正整數
+        currentUpCol = (currentUpCol + 8) % 8; 
         
-        // 取得該行目前堆疊的高度 
-        // 高度規則：如果空心則高度為 0。有中心但該行全空為 1...依此類推。
         let stackHeight = (centerBlock !== null) ? (1 + columns[currentUpCol].length) : 0;
-        
-        // 方塊應該停止掉落的 Y 座標 (以中心點 CY 為基準，依堆疊層數往上扣)
         let stopY = CY - stackHeight * BLOCK_SIZE;
         
         // 發生碰撞
         if (fallingBlock.y >= stopY) {
-            fallingBlock.y = stopY; // 強制對齊捕捉
+            fallingBlock.y = stopY; 
             
-            // 將新方塊資料儲存入對應陣列
             if (centerBlock === null) {
                 centerBlock = fallingBlock.color;
             } else {
                 columns[currentUpCol].push(fallingBlock.color);
             }
             
-            // 彈性回饋動畫效果
             boardScale = 0.96; 
             
-            // 判斷是否超出半徑 4 顆方塊的圓型限制 (超出則由堆疊高度判斷)
-            // stackHeight 代表放下的這顆方塊是第幾個半徑單位，大於 4 代表放在了第 5 單位
             if (stackHeight > 4) {
                 isGameOver = true;
                 setTimeout(() => {
@@ -258,7 +258,6 @@ function updatePhysics() {
                 }, 100);
             }
             
-            // 清除掉落塊，觸發檢查消除
             fallingBlock = null;
             if (!isGameOver) {
                 checkMatches();
@@ -269,10 +268,10 @@ function updatePhysics() {
     // 粒子系統狀態更新
     for(let i = particles.length - 1; i >= 0; i--) {
         let p = particles[i];
-        p.x += p.vx;
-        p.y += p.vy;
-        p.life -= 0.04;
-        p.rot += p.vr; // 套用粒子滾動
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.life -= 0.04 * dt;
+        p.rot += p.vr * dt;
         if (p.life <= 0) {
             particles.splice(i, 1);
         }
@@ -763,10 +762,21 @@ function initAudio() {
         audioCtx.resume();
     }
     
-    // 當玩家第一次動作時，順勢啟動背景音樂
-    if (bgmAudioFile.paused) {
-        bgmAudioFile.play().catch(e => console.log('BGM 播放尚未被瀏覽器解鎖:', e));
-    }
+    // 當玩家第一次動作時，強制同時「播放後立即暫停」所有音效以完整解鎖
+    [bgmAudioFile, turnAudioFile, clearAudioFile].forEach(audio => {
+        if (audio.paused) {
+            // 背景音樂正常啟動
+            if (audio === bgmAudioFile) {
+                audio.play().catch(e => console.log('BGM 播放尚未被瀏覽器解鎖:', e));
+            } else {
+                // 其他特效音快速播放並暫停，完成解鎖
+                audio.play().then(() => {
+                    audio.pause();
+                    audio.currentTime = 0;
+                }).catch(e => console.log('音效解鎖失敗:', e));
+            }
+        }
+    });
 }
 
 // 播放瓷盤轉動的音效 (從音檔播放)
@@ -778,10 +788,17 @@ function playTurnSound() {
 
 // 播放方塊消除的音效 (從音檔播放)
 function playClearSound() {
-    // 使用 cloneNode 允許連鎖 Combo 發生時音效重疊播放，不會中斷上一個聲音
-    let clone = clearAudioFile.cloneNode(true);
-    clone.volume = 0.9;
-    clone.play().catch(err => console.log('音檔播放尚未解鎖或發生錯誤:', err));
+    // 為了手機相容性，不建議頻繁使用 cloneNode
+    // 如果想要重疊感，至少確保檔案已經 Load 完畢
+    let playSound = clearAudioFile.cloneNode(true);
+    playSound.volume = 0.9;
+    // 為了確保 clone 出來的聲音也能播，這裡需要再次 play
+    playSound.play().catch(err => {
+        // 如果 clone 失敗，退而求其次使用主檔案
+        console.log('消除音效重疊播放受限，嘗試主軌播放');
+        clearAudioFile.currentTime = 0;
+        clearAudioFile.play();
+    });
 }
 
 // 確保腳本載入完畢即啟動
